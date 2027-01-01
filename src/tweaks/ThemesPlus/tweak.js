@@ -15,6 +15,7 @@ let shadowWarned = false;
 let scheduled = false;
 const shadowImages = {};
 const shadows = new Map();
+const overlayReady = new Set();
 
 function prefBool(key, fallback) {
   let v;
@@ -79,16 +80,18 @@ function iconImage(icon) {
   for (const s of subviewsOf(icon)) if (classOf(s).indexOf("SBIconImageView") >= 0) return s;
   return null;
 }
-function applyOverlay(icon, under) {
+function applyOverlay(icon, under, key) {
   const want = enabled && prefBool("overlay", true);
   let v = null;
   try { v = under.call("viewWithTag:", OVERLAY_TAG); } catch (e) {}
   if (!want) {
     if (v) v.call("removeFromSuperview");
+    overlayReady.delete(key);
     return;
   }
   const img = overlay();
   if (!img) return;
+  let created = false;
   if (!v) {
     const b = under.call("bounds") || [0, 0, 0, 0];
     v = cls("UIImageView").call("alloc").call("initWithFrame:", [0, 0, b[2], b[3]]);
@@ -98,12 +101,18 @@ function applyOverlay(icon, under) {
     v.call("setUserInteractionEnabled:", false);
     v.call("setAutoresizingMask:", 18);
     under.call("addSubview:", v);
+    overlayReady.delete(key);
+    created = true;
   }
-  v.call("setImage:", img);
-  under.call("bringSubviewToFront:", v);
+  // The picture is set once per icon view per script run. An existing view is re-added once to put it
+  // above later system subviews without calling bringSubviewToFront: on every refresh.
+  if (!overlayReady.has(key)) {
+    if (!created) under.call("addSubview:", v);
+    v.call("setImage:", img);
+    overlayReady.add(key);
+  }
 }
-function applyShadow(icon, under) {
-  const key = String(icon.call("hash"));
+function applyShadow(icon, under, key) {
   const want = enabled && prefBool("shadow", true) && prefNumber("opacity", 35) > 0;
   const rec = shadows.get(key);
   if (!want) {
@@ -113,7 +122,10 @@ function applyShadow(icon, under) {
     shadows.delete(key);
     return;
   }
-  const img = shadowImage(prefNumber("blur", 2));
+  let blur = Math.round(Number(prefNumber("blur", 2)) / 2) * 2;
+  if (!isFinite(blur) || blur < 2) blur = 2;
+  if (blur > 20) blur = 20;
+  const img = shadowImage(blur);
   if (!img) return;
   const parent = under.call("superview");
   if (!parent) return;
@@ -131,7 +143,7 @@ function applyShadow(icon, under) {
     s.call("setUserInteractionEnabled:", false);
     s.call("setAutoresizingMask:", 18);
     parent.call("insertSubview:belowSubview:", s, under);
-    shadows.set(key, { shadow: s, parentKey: pk });
+    shadows.set(key, { shadow: s, parentKey: pk, frameKey: "", imageBlur: 0, alpha: -1 });
   } else {
     let sp = null;
     try { sp = s.call("superview"); } catch (e) {}
@@ -139,27 +151,58 @@ function applyShadow(icon, under) {
       s.call("removeFromSuperview");
       parent.call("insertSubview:belowSubview:", s, under);
       rec.parentKey = pk;
+      rec.frameKey = "";
     }
   }
-  s.call("setFrame:", frame);
-  s.call("setImage:", img);
-  s.call("setAlpha:", Math.max(0, Math.min(100, prefNumber("opacity", 35))) / 100);
+  const rec2 = shadows.get(key);
+  const frameKey = frame.join(",");
+  if (rec2.frameKey !== frameKey) {
+    s.call("setFrame:", frame);
+    rec2.frameKey = frameKey;
+  }
+  if (rec2.imageBlur !== blur) {
+    s.call("setImage:", img);
+    rec2.imageBlur = blur;
+  }
+  const alpha = Math.max(0, Math.min(100, prefNumber("opacity", 35))) / 100;
+  if (rec2.alpha !== alpha) {
+    s.call("setAlpha:", alpha);
+    rec2.alpha = alpha;
+  }
 }
-function applyIcon(icon) {
+function applyIcon(icon, key) {
   const under = iconImage(icon);
   if (!under) return;
-  applyOverlay(icon, under);
-  applyShadow(icon, under);
+  applyOverlay(icon, under, key);
+  applyShadow(icon, under, key);
 }
 function refresh() {
   if (!enabled) return;
   let icons = [];
   try { icons = views("SBIconView") || []; } catch (e) { return; }
+  const current = new Set();
   for (const icon of icons) {
-    try { applyIcon(icon); } catch (e) {}
+    try {
+      const key = String(icon.call("hash"));
+      current.add(key);
+      applyIcon(icon, key);
+    } catch (e) {}
+  }
+  // Shadow views are held by their superview, not by the icon view, so remove ones whose icon view is gone.
+  if (icons.length) {
+    for (const key of Array.from(shadows.keys())) {
+      if (current.has(key)) continue;
+      const rec = shadows.get(key);
+      try { if (rec && rec.shadow) rec.shadow.call("removeFromSuperview"); } catch (e) {}
+      shadows.delete(key);
+    }
+    for (const key of Array.from(overlayReady)) {
+      if (!current.has(key)) overlayReady.delete(key);
+    }
   }
 }
 function clearAll() {
+  overlayReady.clear();
   for (const rec of shadows.values()) {
     try { rec.shadow.call("removeFromSuperview"); } catch (e) {}
   }
@@ -218,7 +261,7 @@ onSwitch(state => {
   scheduled = false;
   if (enabled) refresh(); else clearAll();
 });
-every(2, () => { if (enabled) refresh(); });
+every(5, () => { if (enabled) refresh(); });
 
 cleanupOldShadows();
 refresh();
